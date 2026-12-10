@@ -1,0 +1,601 @@
+name: KD Android Build
+
+run-name: kd-build-${{ inputs.build_ref }}
+
+# Dispatched by KD Android Builder through the GitHub Actions API.
+# Commit this file as .github/workflows/android-build.yml in the repository you
+# connect in Build settings. It generates the native Android project itself.
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_ref:
+        description: Build reference issued by KD Android Builder
+        required: true
+        type: string
+      build_config:
+        description: JSON build configuration (project, source URLs, AdMob, signing)
+        required: true
+        type: string
+
+concurrency:
+  group: kd-build-${{ inputs.build_ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build Android package
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Read build configuration
+        id: cfg
+        env:
+          BUILD_CONFIG: ${{ inputs.build_config }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$BUILD_CONFIG" > "$RUNNER_TEMP/build.json"
+          jq . "$RUNNER_TEMP/build.json" > /dev/null
+          {
+            echo "start_file=$(jq -r '.project.startFile' "$RUNNER_TEMP/build.json")"
+            echo "orientation=$(jq -r '.project.orientation' "$RUNNER_TEMP/build.json")"
+            echo "build_type=$(jq -r '.build.type' "$RUNNER_TEMP/build.json")"
+            echo "variant=$(jq -r '.build.variant' "$RUNNER_TEMP/build.json")"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+
+      - name: Download the uploaded web application
+        env:
+          BUILD_CONFIG: ${{ inputs.build_config }}
+          START_FILE: ${{ steps.cfg.outputs.start_file }}
+        run: |
+          set -euo pipefail
+          WWW="$RUNNER_TEMP/www"
+          mkdir -p "$WWW"
+
+          ZIP_URL=$(printf '%s' "$BUILD_CONFIG" | jq -r '.source.zip_url // ""')
+          if [ -n "$ZIP_URL" ] && [ "$ZIP_URL" != "null" ]; then
+            echo "Downloading the source archive"
+            curl -fsSL "$ZIP_URL" -o "$RUNNER_TEMP/source.zip"
+            unzip -q "$RUNNER_TEMP/source.zip" -d "$WWW"
+            TOP=$(find "$WWW" -mindepth 1 -maxdepth 1 -type d | head -1)
+            if [ -n "$TOP" ] && [ ! -f "$WWW/$START_FILE" ] && [ -f "$TOP/$START_FILE" ]; then
+              cp -r "$TOP/." "$WWW/"
+            fi
+          fi
+
+          COUNT=$(printf '%s' "$BUILD_CONFIG" | jq '.source.files | length')
+          if [ "$COUNT" -gt 0 ]; then
+            echo "Downloading $COUNT individual files"
+            printf '%s' "$BUILD_CONFIG" | jq -c '.source.files[]' | while read -r file; do
+              REL=$(printf '%s' "$file" | jq -r '.path')
+              URL=$(printf '%s' "$file" | jq -r '.url')
+              mkdir -p "$WWW/$(dirname "$REL")"
+              curl -fsSL "$URL" -o "$WWW/$REL"
+            done
+          fi
+
+          if [ ! -f "$WWW/$START_FILE" ]; then
+            echo "::error::Start file $START_FILE is missing from the uploaded project"
+            find "$WWW" -maxdepth 2 -type f | head -40
+            exit 1
+          fi
+
+      - name: Generate the native Android project
+        env:
+          BUILD_CONFIG: ${{ inputs.build_config }}
+          START_FILE: ${{ steps.cfg.outputs.start_file }}
+          ORIENTATION: ${{ steps.cfg.outputs.orientation }}
+          VARIANT: ${{ steps.cfg.outputs.variant }}
+        run: |
+          set -euo pipefail
+          CFG="$RUNNER_TEMP/build.json"
+          PROJ="$GITHUB_WORKSPACE/android"
+          PKG=$(jq -r '.project.packageName' "$CFG")
+          VNAME=$(jq -r '.project.versionName' "$CFG")
+          VCODE=$(jq -r '.project.versionCode' "$CFG")
+          MINSDK=$(jq -r '.project.minSdk' "$CFG")
+          PKG_PATH=$(printf '%s' "$PKG" | tr '.' '/')
+
+          mkdir -p "$PROJ/app/src/main/java/$PKG_PATH"
+          mkdir -p "$PROJ/app/src/main/res/values"
+          mkdir -p "$PROJ/app/src/main/res/drawable"
+          mkdir -p "$PROJ/app/src/main/assets"
+          cp -r "$RUNNER_TEMP/www" "$PROJ/app/src/main/assets/www"
+
+          case "$ORIENTATION" in
+            landscape) SCREEN="landscape" ;;
+            auto) SCREEN="sensor" ;;
+            *) SCREEN="portrait" ;;
+          esac
+
+          PERMS=""
+          for cap in $(jq -r '.project.capabilities[]?' "$CFG"); do
+            case "$cap" in
+              camera|flashlight) PERMS="${PERMS}    <uses-permission android:name=\"android.permission.CAMERA\" />\n" ;;
+              vibration) PERMS="${PERMS}    <uses-permission android:name=\"android.permission.VIBRATE\" />\n" ;;
+              location) PERMS="${PERMS}    <uses-permission android:name=\"android.permission.ACCESS_FINE_LOCATION\" />\n" ;;
+              notifications) PERMS="${PERMS}    <uses-permission android:name=\"android.permission.POST_NOTIFICATIONS\" />\n" ;;
+              file_upload) PERMS="${PERMS}    <uses-permission android:name=\"android.permission.READ_MEDIA_IMAGES\" />\n" ;;
+              file_download) PERMS="${PERMS}    <uses-permission android:name=\"android.permission.WRITE_EXTERNAL_STORAGE\" />\n" ;;
+            esac
+          done
+          PERMS=$(printf "$PERMS")
+
+          if [ "$VARIANT" = "debug" ]; then
+            APP_ID="ca-app-pub-3940256099942544~3347511713"
+            DEBUG_FLAG=true
+          else
+            APP_ID=$(jq -r '.admob.appId // ""' "$CFG")
+            DEBUG_FLAG=false
+            if [ -z "$APP_ID" ] || [ "$APP_ID" = "null" ]; then
+              APP_ID="ca-app-pub-3940256099942544~3347511713"
+            fi
+          fi
+
+          jq --argjson debug "$DEBUG_FLAG" '(.admob // {}) as $a | {
+            bannerEnabled: ($a.banner.enabled // false),
+            bannerUnitId: (if $debug then "ca-app-pub-3940256099942544/6300978111" else ($a.banner.unitId // "") end),
+            interstitialEnabled: ($a.interstitial.enabled // false),
+            interstitialUnitId: (if $debug then "ca-app-pub-3940256099942544/1033173712" else ($a.interstitial.unitId // "") end),
+            rewardedEnabled: ($a.rewarded.enabled // false),
+            rewardedUnitId: (if $debug then "ca-app-pub-3940256099942544/5224354917" else ($a.rewarded.unitId // "") end),
+            appOpenEnabled: ($a.appOpen.enabled // false),
+            appOpenUnitId: (if $debug then "ca-app-pub-3940256099942544/9257395921" else ($a.appOpen.unitId // "") end)
+          }' "$CFG" > "$PROJ/app/src/main/assets/admob.json"
+
+          ICON_URL=$(jq -r '.icon_url // ""' "$CFG")
+          if [ -n "$ICON_URL" ] && [ "$ICON_URL" != "null" ]; then
+            curl -fsSL "$ICON_URL" -o "$PROJ/app/src/main/res/drawable/ic_launcher.png" || ICON_URL=""
+          fi
+          if [ -z "$ICON_URL" ] || [ "$ICON_URL" = "null" ]; then
+            cat > "$PROJ/app/src/main/res/drawable/ic_launcher.xml" <<'XML'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp" android:height="108dp"
+              android:viewportWidth="108" android:viewportHeight="108">
+            <path android:fillColor="#0F172A" android:pathData="M0,0h108v108h-108z" />
+            <path android:fillColor="#22C55E" android:pathData="M30,30h48v48h-48z" />
+          </vector>
+          XML
+          fi
+
+          cat > "$PROJ/settings.gradle" <<'GRADLE'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.PREFER_SETTINGS)
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "KDWebApp"
+          include ':app'
+          GRADLE
+
+          cat > "$PROJ/build.gradle" <<'GRADLE'
+          plugins {
+              id 'com.android.application' version '8.5.2' apply false
+          }
+          GRADLE
+
+          cat > "$PROJ/gradle.properties" <<'GRADLE'
+          android.useAndroidX=true
+          org.gradle.jvmargs=-Xmx2048m
+          android.nonTransitiveRClass=true
+          GRADLE
+
+          cat > "$PROJ/app/build.gradle" <<'GRADLE'
+          plugins { id 'com.android.application' }
+
+          android {
+              namespace '__PACKAGE__'
+              compileSdk 34
+
+              defaultConfig {
+                  applicationId '__PACKAGE__'
+                  minSdk __MIN_SDK__
+                  targetSdk 34
+                  versionCode __VERSION_CODE__
+                  versionName '__VERSION_NAME__'
+              }
+
+              signingConfigs {
+                  release {
+                      if (System.getenv('KEYSTORE_FILE')) {
+                          storeFile file(System.getenv('KEYSTORE_FILE'))
+                          storePassword System.getenv('KEYSTORE_PASSWORD')
+                          keyAlias System.getenv('KEY_ALIAS')
+                          keyPassword System.getenv('KEY_PASSWORD')
+                      }
+                  }
+              }
+
+              buildTypes {
+                  release {
+                      minifyEnabled false
+                      signingConfig System.getenv('KEYSTORE_FILE') ? signingConfigs.release : signingConfigs.debug
+                  }
+              }
+
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+          }
+
+          dependencies {
+              implementation 'com.google.android.gms:play-services-ads:23.6.0'
+          }
+          GRADLE
+
+          cat > "$PROJ/app/src/main/res/values/strings.xml" <<'XML'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="app_name">__APP_NAME__</string>
+          </resources>
+          XML
+
+          cat > "$PROJ/app/src/main/AndroidManifest.xml" <<XML
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+          $PERMS
+              <application
+                  android:label="@string/app_name"
+                  android:icon="@drawable/ic_launcher"
+                  android:allowBackup="true"
+                  android:hardwareAccelerated="true"
+                  android:usesCleartextTraffic="false"
+                  android:theme="@android:style/Theme.Material.Light.NoActionBar">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:screenOrientation="$SCREEN"
+                      android:configChanges="orientation|screenSize|keyboardHidden">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <meta-data
+                      android:name="com.google.android.gms.ads.APPLICATION_ID"
+                      android:value="$APP_ID" />
+              </application>
+          </manifest>
+          XML
+
+          cat > "$PROJ/app/src/main/java/$PKG_PATH/MainActivity.java" <<'JAVA'
+          package __PACKAGE__;
+
+          import android.app.Activity;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.pm.PackageManager;
+          import android.hardware.camera2.CameraManager;
+          import android.location.Location;
+          import android.location.LocationManager;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.os.VibrationEffect;
+          import android.os.Vibrator;
+          import android.view.ViewGroup;
+          import android.webkit.JavascriptInterface;
+          import android.webkit.WebSettings;
+          import android.webkit.WebView;
+          import android.webkit.WebViewClient;
+          import android.widget.LinearLayout;
+          import android.widget.Toast;
+
+          import android.app.Activity;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.pm.PackageManager;
+          import android.hardware.camera2.CameraManager;
+          import android.location.Location;
+          import android.location.LocationManager;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.os.VibrationEffect;
+          import android.os.Vibrator;
+          import android.view.ViewGroup;
+          import android.webkit.JavascriptInterface;
+          import android.webkit.WebSettings;
+          import android.webkit.WebView;
+          import android.webkit.WebViewClient;
+          import android.widget.LinearLayout;
+          import android.widget.Toast;
+
+          import com.google.android.gms.ads.AdRequest;
+          import com.google.android.gms.ads.AdSize;
+          import com.google.android.gms.ads.AdView;
+          import com.google.android.gms.ads.LoadAdError;
+          import com.google.android.gms.ads.MobileAds;
+          import com.google.android.gms.ads.appopen.AppOpenAd;
+          import com.google.android.gms.ads.interstitial.InterstitialAd;
+          import com.google.android.gms.ads.interstitial.InterstitialAdLoadCallback;
+          import com.google.android.gms.ads.rewarded.RewardedAd;
+          import com.google.android.gms.ads.rewarded.RewardedAdLoadCallback;
+
+          import org.json.JSONObject;
+
+          import java.io.InputStream;
+          import java.util.Scanner;
+
+          public class MainActivity extends Activity {
+
+              private WebView webView;
+              private JSONObject ads = new JSONObject();
+              private AdView banner;
+              private InterstitialAd interstitial;
+              private RewardedAd rewarded;
+              private AppOpenAd appOpen;
+
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  ads = readJson("admob.json");
+
+                  LinearLayout root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+
+                  webView = new WebView(this);
+                  webView.setLayoutParams(new LinearLayout.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+                  WebSettings s = webView.getSettings();
+                  s.setJavaScriptEnabled(true);
+                  s.setDomStorageEnabled(true);
+                  s.setAllowFileAccess(true);
+                  s.setMediaPlaybackRequiresUserGesture(false);
+                  webView.setWebViewClient(new WebViewClient());
+                  webView.addJavascriptInterface(new Bridge(), "KDNative");
+                  webView.loadUrl("file:///android_asset/www/__START_FILE__");
+                  root.addView(webView);
+
+                  if (ads.optBoolean("bannerEnabled", false)) {
+                      banner = new AdView(this);
+                      banner.setAdUnitId(ads.optString("bannerUnitId", ""));
+                      banner.setAdSize(AdSize.BANNER);
+                      root.addView(banner, new LinearLayout.LayoutParams(
+                              ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+                  }
+
+                  setContentView(root);
+
+                  MobileAds.initialize(this, status -> {
+                      if (banner != null) banner.loadAd(new AdRequest.Builder().build());
+                      loadInterstitial();
+                      loadRewarded();
+                      loadAppOpen();
+                  });
+              }
+
+              @Override
+              public void onBackPressed() {
+                  if (webView != null && webView.canGoBack()) {
+                      webView.goBack();
+                  } else {
+                      super.onBackPressed();
+                  }
+              }
+
+              private JSONObject readJson(String name) {
+                  try (InputStream is = getAssets().open(name);
+                       Scanner sc = new Scanner(is).useDelimiter("\\A")) {
+                      return new JSONObject(sc.hasNext() ? sc.next() : "{}");
+                  } catch (Exception e) {
+                      return new JSONObject();
+                  }
+              }
+
+              private void loadInterstitial() {
+                  String unit = ads.optString("interstitialUnitId", "");
+                  if (!ads.optBoolean("interstitialEnabled", false) || unit.isEmpty()) return;
+                  InterstitialAd.load(this, unit, new AdRequest.Builder().build(),
+                          new InterstitialAdLoadCallback() {
+                              @Override public void onAdLoaded(InterstitialAd ad) { interstitial = ad; }
+                              @Override public void onAdFailedToLoad(LoadAdError error) { interstitial = null; }
+                          });
+              }
+
+              private void loadRewarded() {
+                  String unit = ads.optString("rewardedUnitId", "");
+                  if (!ads.optBoolean("rewardedEnabled", false) || unit.isEmpty()) return;
+                  RewardedAd.load(this, unit, new AdRequest.Builder().build(),
+                          new RewardedAdLoadCallback() {
+                              @Override public void onAdLoaded(RewardedAd ad) { rewarded = ad; }
+                              @Override public void onAdFailedToLoad(LoadAdError error) { rewarded = null; }
+                          });
+              }
+
+              private void loadAppOpen() {
+                  String unit = ads.optString("appOpenUnitId", "");
+                  if (!ads.optBoolean("appOpenEnabled", false) || unit.isEmpty()) return;
+                  AppOpenAd.load(this, unit, new AdRequest.Builder().build(),
+                          new AppOpenAd.AppOpenAdLoadCallback() {
+                              @Override public void onAdLoaded(AppOpenAd ad) {
+                                  appOpen = ad;
+                                  ad.show(MainActivity.this);
+                                  appOpen = null;
+                              }
+                              @Override public void onAdFailedToLoad(LoadAdError error) { appOpen = null; }
+                          });
+              }
+
+              private class Bridge {
+
+                  @JavascriptInterface
+                  public void vibrate(int ms) {
+                      Vibrator v = (Vibrator) getSystemService(Context.VIBRATOR_SERVICE);
+                      if (v == null) return;
+                      if (Build.VERSION.SDK_INT >= 26) {
+                          v.vibrate(VibrationEffect.createOneShot(ms, VibrationEffect.DEFAULT_AMPLITUDE));
+                      } else {
+                          v.vibrate(ms);
+                      }
+                  }
+
+                  @JavascriptInterface
+                  public void toast(String message) {
+                      runOnUiThread(() -> Toast.makeText(MainActivity.this, message, Toast.LENGTH_SHORT).show());
+                  }
+
+                  @JavascriptInterface
+                  public void setTorch(boolean on) {
+                      try {
+                          CameraManager cm = (CameraManager) getSystemService(Context.CAMERA_SERVICE);
+                          if (cm == null || cm.getCameraIdList().length == 0) return;
+                          cm.setTorchMode(cm.getCameraIdList()[0], on);
+                      } catch (Exception ignored) {
+                      }
+                  }
+
+                  @JavascriptInterface
+                  public void share(String text) {
+                      Intent intent = new Intent(Intent.ACTION_SEND);
+                      intent.setType("text/plain");
+                      intent.putExtra(Intent.EXTRA_TEXT, text);
+                      startActivity(Intent.createChooser(intent, "Share"));
+                  }
+
+                  @JavascriptInterface
+                  public void getLocation(String callbackId) {
+                      runOnUiThread(() -> {
+                          String payload = "{\"error\":\"unavailable\"}";
+                          try {
+                              if (Build.VERSION.SDK_INT >= 23 && checkSelfPermission(
+                                      android.Manifest.permission.ACCESS_FINE_LOCATION)
+                                      == PackageManager.PERMISSION_GRANTED) {
+                                  LocationManager lm =
+                                          (LocationManager) getSystemService(Context.LOCATION_SERVICE);
+                                  Location loc = lm.getLastKnownLocation(LocationManager.GPS_PROVIDER);
+                                  if (loc == null) {
+                                      loc = lm.getLastKnownLocation(LocationManager.NETWORK_PROVIDER);
+                                  }
+                                  if (loc != null) {
+                                      payload = "{\"latitude\":" + loc.getLatitude()
+                                              + ",\"longitude\":" + loc.getLongitude() + "}";
+                                  }
+                              }
+                          } catch (Exception ignored) {
+                          }
+                          webView.evaluateJavascript("window.onNativeResult && window.onNativeResult('"
+                                  + callbackId + "'," + payload + ");", null);
+                      });
+                  }
+
+                  @JavascriptInterface
+                  public void showInterstitial() {
+                      runOnUiThread(() -> {
+                          if (interstitial != null) {
+                              interstitial.show(MainActivity.this);
+                              interstitial = null;
+                          }
+                          loadInterstitial();
+                      });
+                  }
+
+                  @JavascriptInterface
+                  public void showRewarded() {
+                      runOnUiThread(() -> {
+                          if (rewarded != null) {
+                              rewarded.show(MainActivity.this, item -> {
+                              });
+                              rewarded = null;
+                          }
+                          loadRewarded();
+                      });
+                  }
+
+                  @JavascriptInterface
+                  public void showAppOpen() {
+                      runOnUiThread(() -> {
+                          if (appOpen != null) {
+                              appOpen.show(MainActivity.this);
+                              appOpen = null;
+                          }
+                          loadAppOpen();
+                      });
+                  }
+              }
+          }
+          JAVA
+
+          sed -i "s|__PACKAGE__|$PKG|g; s|__VERSION_CODE__|$VCODE|g; s|__MIN_SDK__|$MINSDK|g; s|__VERSION_NAME__|$VNAME|g" \
+            "$PROJ/app/build.gradle" "$PROJ/app/src/main/java/$PKG_PATH/MainActivity.java"
+          sed -i "s|__APP_NAME__|$(jq -r '.project.name' "$CFG")|g" \
+            "$PROJ/app/src/main/res/values/strings.xml"
+          sed -i "s|__START_FILE__|$START_FILE|g" \
+            "$PROJ/app/src/main/java/$PKG_PATH/MainActivity.java"
+
+      - name: Build package
+        id: package
+        env:
+          VARIANT: ${{ steps.cfg.outputs.variant }}
+          BUILD_TYPE: ${{ steps.cfg.outputs.build_type }}
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ "$VARIANT" = "release" ]; then
+            if [ -z "${KEYSTORE_BASE64:-}" ]; then
+              echo "::error::Release builds need the KEYSTORE_BASE64 repository secret."
+              exit 1
+            fi
+            printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
+            export KEYSTORE_FILE="$RUNNER_TEMP/release.jks"
+          fi
+
+          if [ "$BUILD_TYPE" = "aab" ]; then
+            if [ "$VARIANT" = "release" ]; then TASK="bundleRelease"; else TASK="bundleDebug"; fi
+          else
+            if [ "$VARIANT" = "release" ]; then TASK="assembleRelease"; else TASK="assembleDebug"; fi
+          fi
+
+          echo "Running gradle $TASK"
+          gradle -p android "$TASK" --no-daemon --stacktrace
+
+          APK=$(find android/app/build/outputs/apk -name '*.apk' 2>/dev/null | head -1 || true)
+          AAB=$(find android/app/build/outputs/bundle -name '*.aab' 2>/dev/null | head -1 || true)
+          echo "apk=$APK" >> "$GITHUB_OUTPUT"
+          echo "aab=$AAB" >> "$GITHUB_OUTPUT"
+          if [ -z "$APK" ] && [ -z "$AAB" ]; then
+            echo "::error::Gradle finished without producing a package"
+            exit 1
+          fi
+
+      - name: Upload APK
+        if: steps.package.outputs.apk != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: apk
+          path: ${{ steps.package.outputs.apk }}
+          if-no-files-found: error
+
+      - name: Upload AAB
+        if: steps.package.outputs.aab != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: aab
+          path: ${{ steps.package.outputs.aab }}
+          if-no-files-found: error
+
+      - name: Upload the generated Android project
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-project
+          path: android
+          if-no-files-found: warn
